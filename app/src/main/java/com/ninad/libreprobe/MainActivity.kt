@@ -138,14 +138,22 @@ class MainActivity : AppCompatActivity() {
         }
         val uid = tag.id.reversed().joinToString("") { "%02X".format(it) }
         try {
-            nfcv.connect()
-            val fram = readAllBlocks(nfcv)
-            nfcv.close()
-
             val now = System.currentTimeMillis()
             line("")
             line("=== NFC scan @ ${ts.format(Date(now))} ===")
             line("Sensor UID: $uid")
+
+            nfcv.connect()
+            val fram = readFram(nfcv)
+            try { nfcv.close() } catch (_: Exception) {}
+
+            if (fram.isEmpty()) {
+                line("No memory could be read: the sensor replied but refused every block.")
+                line("On an ended Libre 2 Plus this can mean NFC memory reads are disabled.")
+                line("This is NOT a phone/app permission issue and NOT something a firmware")
+                line("change would fix. See the raw response above for what it returned.")
+                return
+            }
             line("Memory read: ${fram.size} bytes")
 
             // Best-effort state read (Libre-1 layout; may be encrypted on 2 Plus).
@@ -219,21 +227,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun readAllBlocks(nfcv: NfcV): ByteArray {
-        val out = ArrayList<Byte>(344)
-        // Libre FRAM is ~43 blocks of 8 bytes. Read single blocks for robustness.
-        for (block in 0 until 43) {
-            val cmd = byteArrayOf(0x02, 0x20, block.toByte()) // flags, read-single-block, addr
-            val resp = nfcv.transceive(cmd)
-            // resp[0] is a status byte (0x00 = ok); 8 data bytes follow.
-            if (resp.isNotEmpty() && resp[0].toInt() == 0 && resp.size >= 9) {
-                for (i in 1..8) out.add(resp[i])
-            } else {
-                // Some sensors return the 8 data bytes without a leading status.
-                if (resp.size >= 8) for (i in 0 until 8) out.add(resp[i])
+    /**
+     * Reads the Libre FRAM (43 blocks x 8 bytes). Returns a full 344-byte buffer; blocks
+     * that could not be read stay zero (consistent across scans, so the diff still works).
+     * Returns an empty array only if nothing at all could be read.
+     *
+     * Method A: ISO-15693 "Read Multiple Blocks" (0x23) in small chunks — one transceive
+     * per chunk, so it finishes before the tag handle times out.
+     * Method B: single-block (0x20) fallback for any block still missing, with retries.
+     * On total failure it prints the raw response / error so the next tap is also a probe.
+     */
+    private fun readFram(nfcv: NfcV): ByteArray {
+        val totalBlocks = 43
+        val out = ByteArray(totalBlocks * 8)
+        val got = BooleanArray(totalBlocks)
+        var lastErr: String? = null
+        var block0Resp: ByteArray? = null
+
+        // Method A — read multiple blocks, 3 at a time.
+        var start = 0
+        while (start < totalBlocks) {
+            val count = minOf(3, totalBlocks - start)
+            for (attempt in 0 until 3) {
+                try {
+                    val cmd = byteArrayOf(0x02, 0x23, start.toByte(), (count - 1).toByte())
+                    val r = nfcv.transceive(cmd)
+                    if (start == 0 && block0Resp == null) block0Resp = r
+                    if (r.isNotEmpty() && (r[0].toInt() and 0xFF) == 0x00 && r.size >= 1 + count * 8) {
+                        System.arraycopy(r, 1, out, start * 8, count * 8)
+                        for (b in 0 until count) got[start + b] = true
+                        break
+                    }
+                } catch (e: Exception) { lastErr = e.message }
+            }
+            start += count
+        }
+
+        if (got.all { it }) {
+            line("Read OK via multi-block (43/43).")
+            return out
+        }
+
+        // Method B — single-block fallback for whatever is still missing.
+        for (block in 0 until totalBlocks) {
+            if (got[block]) continue
+            for (attempt in 0 until 3) {
+                try {
+                    val cmd = byteArrayOf(0x02, 0x20, block.toByte())
+                    val r = nfcv.transceive(cmd)
+                    if (block == 0 && block0Resp == null) block0Resp = r
+                    when {
+                        r.size >= 9 && (r[0].toInt() and 0xFF) == 0x00 -> {
+                            System.arraycopy(r, 1, out, block * 8, 8); got[block] = true
+                        }
+                        r.size == 8 -> {
+                            System.arraycopy(r, 0, out, block * 8, 8); got[block] = true
+                        }
+                    }
+                    if (got[block]) break
+                } catch (e: Exception) { lastErr = e.message }
             }
         }
-        return out.toByteArray()
+
+        val n = got.count { it }
+        line("Blocks read: $n/$totalBlocks" + (if (lastErr != null) "  (last error: $lastErr)" else ""))
+        if (n == 0) {
+            block0Resp?.let { line("Block-0 raw response: ${it.toHex()}") }
+            return ByteArray(0)
+        }
+        if (n < totalBlocks) line("(partial read — diff still valid on the blocks that read)")
+        return out
     }
 
     /** Libre-1 style state/age fields. On 2 Plus these bytes are obfuscated; shown as best-effort. */
@@ -334,4 +397,7 @@ class MainActivity : AppCompatActivity() {
         log.append(s + "\n")
         scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
+
+    private fun ByteArray.toHex(): String =
+        if (isEmpty()) "(empty)" else joinToString(" ") { "%02X".format(it) }
 }

@@ -61,12 +61,15 @@ class MainActivity : AppCompatActivity() {
     private var bleScanner: android.bluetooth.le.BluetoothLeScanner? = null
     private var bleCallback: ScanCallback? = null
 
+    companion object { const val APP_VERSION = "v1.1" }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         scroll = findViewById(R.id.scroll)
         log = findViewById(R.id.log)
+        line("LibreProbe $APP_VERSION — multi-strategy NFC probe")
         findViewById<Button>(R.id.btnReset).setOnClickListener {
             previous = null
             line("— snapshots cleared. Next tap starts a fresh comparison. —")
@@ -144,7 +147,7 @@ class MainActivity : AppCompatActivity() {
             line("Sensor UID: $uid")
 
             nfcv.connect()
-            val fram = readFram(nfcv)
+            val fram = readFram(nfcv, tag.id)
             try { nfcv.close() } catch (_: Exception) {}
 
             if (fram.isEmpty()) {
@@ -227,75 +230,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun strategyName(s: Int) = when (s) {
+        1 -> "single/unaddressed (0x02 0x20)"
+        2 -> "single/addressed (0x22 0x20 +UID)"
+        else -> "read-multiple (0x02 0x23)"
+    }
+
+    /** Build the transceive command for a strategy + block. */
+    private fun blockCmd(s: Int, uid: ByteArray, block: Int): ByteArray = when (s) {
+        1 -> byteArrayOf(0x02, 0x20, block.toByte())
+        2 -> byteArrayOf(0x22, 0x20) + uid + byteArrayOf(block.toByte())
+        else -> byteArrayOf(0x02, 0x23, block.toByte(), 0x00) // one block via read-multiple
+    }
+
+    /** Pull the 8 data bytes out of a response, or null if it's an error/short frame. */
+    private fun extract8(r: ByteArray): ByteArray? = when {
+        r.size >= 9 && (r[0].toInt() and 0xFF) == 0x00 -> r.copyOfRange(1, 9)
+        r.size == 8 -> r
+        else -> null
+    }
+
     /**
-     * Reads the Libre FRAM (43 blocks x 8 bytes). Returns a full 344-byte buffer; blocks
-     * that could not be read stay zero (consistent across scans, so the diff still works).
-     * Returns an empty array only if nothing at all could be read.
-     *
-     * Method A: ISO-15693 "Read Multiple Blocks" (0x23) in small chunks — one transceive
-     * per chunk, so it finishes before the tag handle times out.
-     * Method B: single-block (0x20) fallback for any block still missing, with retries.
-     * On total failure it prints the raw response / error so the next tap is also a probe.
+     * Reads the Libre FRAM (43 blocks x 8 bytes). First probes block 0 with three ISO-15693
+     * read strategies, printing the sensor's raw reply to each, then reads all blocks with
+     * whichever strategy actually returned data. Returns a full 344-byte buffer (unread
+     * blocks stay zero, still consistent for the diff); empty only if nothing read at all.
      */
-    private fun readFram(nfcv: NfcV): ByteArray {
-        val totalBlocks = 43
-        val out = ByteArray(totalBlocks * 8)
-        val got = BooleanArray(totalBlocks)
-        var lastErr: String? = null
-        var block0Resp: ByteArray? = null
-
-        // Method A — read multiple blocks, 3 at a time.
-        var start = 0
-        while (start < totalBlocks) {
-            val count = minOf(3, totalBlocks - start)
-            for (attempt in 0 until 3) {
-                try {
-                    val cmd = byteArrayOf(0x02, 0x23, start.toByte(), (count - 1).toByte())
-                    val r = nfcv.transceive(cmd)
-                    if (start == 0 && block0Resp == null) block0Resp = r
-                    if (r.isNotEmpty() && (r[0].toInt() and 0xFF) == 0x00 && r.size >= 1 + count * 8) {
-                        System.arraycopy(r, 1, out, start * 8, count * 8)
-                        for (b in 0 until count) got[start + b] = true
-                        break
-                    }
-                } catch (e: Exception) { lastErr = e.message }
-            }
-            start += count
-        }
-
-        if (got.all { it }) {
-            line("Read OK via multi-block (43/43).")
-            return out
-        }
-
-        // Method B — single-block fallback for whatever is still missing.
-        for (block in 0 until totalBlocks) {
-            if (got[block]) continue
-            for (attempt in 0 until 3) {
-                try {
-                    val cmd = byteArrayOf(0x02, 0x20, block.toByte())
-                    val r = nfcv.transceive(cmd)
-                    if (block == 0 && block0Resp == null) block0Resp = r
-                    when {
-                        r.size >= 9 && (r[0].toInt() and 0xFF) == 0x00 -> {
-                            System.arraycopy(r, 1, out, block * 8, 8); got[block] = true
-                        }
-                        r.size == 8 -> {
-                            System.arraycopy(r, 0, out, block * 8, 8); got[block] = true
-                        }
-                    }
-                    if (got[block]) break
-                } catch (e: Exception) { lastErr = e.message }
+    private fun readFram(nfcv: NfcV, uid: ByteArray): ByteArray {
+        val total = 43
+        var chosen = 0
+        for (s in intArrayOf(1, 2, 3)) {
+            try {
+                val r = nfcv.transceive(blockCmd(s, uid, 0))
+                line("Probe ${strategyName(s)} -> ${r.toHex()}")
+                if (extract8(r) != null) { chosen = s; break }
+            } catch (e: Exception) {
+                line("Probe ${strategyName(s)} -> threw: ${e.message}")
+                if (e.message?.contains("lost", true) == true) break // tag gone; retap needed
             }
         }
 
-        val n = got.count { it }
-        line("Blocks read: $n/$totalBlocks" + (if (lastErr != null) "  (last error: $lastErr)" else ""))
-        if (n == 0) {
-            block0Resp?.let { line("Block-0 raw response: ${it.toHex()}") }
+        if (chosen == 0) {
+            line("No read strategy returned data (see raw replies above).")
             return ByteArray(0)
         }
-        if (n < totalBlocks) line("(partial read — diff still valid on the blocks that read)")
+        line("Reading all blocks via ${strategyName(chosen)}.")
+
+        val out = ByteArray(total * 8)
+        val got = BooleanArray(total)
+        for (block in 0 until total) {
+            for (attempt in 0 until 3) {
+                try {
+                    val data = extract8(nfcv.transceive(blockCmd(chosen, uid, block)))
+                    if (data != null) { System.arraycopy(data, 0, out, block * 8, 8); got[block] = true; break }
+                } catch (_: Exception) { /* retry */ }
+            }
+        }
+        val n = got.count { it }
+        line("Blocks read: $n/$total")
+        if (n == 0) return ByteArray(0)
+        if (n < total) line("(partial read — diff still valid on blocks that read)")
         return out
     }
 

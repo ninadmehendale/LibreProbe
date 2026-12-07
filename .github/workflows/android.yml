@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -31,3 +33,15 @@ jobs:
           name: LibreProbe-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish APK to apk-build branch
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/app-debug.apk
+          git checkout --orphan apk-build
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          git add -f dist/app-debug.apk
+          git commit -m "APK build artifact [skip ci]"
+          git push origin apk-build --force

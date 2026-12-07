@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
     private var bleScanner: android.bluetooth.le.BluetoothLeScanner? = null
     private var bleCallback: ScanCallback? = null
 
-    companion object { const val APP_VERSION = "v1.1" }
+    companion object { const val APP_VERSION = "v1.2" }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -258,6 +258,24 @@ class MainActivity : AppCompatActivity() {
      */
     private fun readFram(nfcv: NfcV, uid: ByteArray): ByteArray {
         val total = 43
+
+        // --- Protocol identification probes (info commands; print raw replies) ---
+        val infoProbes = listOf(
+            "GetSystemInfo (0x2B)" to byteArrayOf(0x02, 0x2B),
+            "GetPatchInfo (0xA1 07)" to byteArrayOf(0x02, 0xA1.toByte(), 0x07),
+            "Custom (0xA1)" to byteArrayOf(0x02, 0xA1.toByte()),
+            "Custom (0xA0 07)" to byteArrayOf(0x02, 0xA0.toByte(), 0x07)
+        )
+        for ((label, cmd) in infoProbes) {
+            try {
+                line("Probe $label -> ${nfcv.transceive(cmd).toHex()}")
+            } catch (e: Exception) {
+                line("Probe $label -> threw: ${e.message}")
+                if (e.message?.contains("lost", true) == true) { line("(tag lost — tap again)"); return ByteArray(0) }
+            }
+        }
+
+        // --- Standard read strategies (these can actually yield FRAM bytes) ---
         var chosen = 0
         for (s in intArrayOf(1, 2, 3)) {
             try {

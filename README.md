@@ -4,6 +4,14 @@ An experimental Android app that tests whether a **FreeStyle Libre 2 Plus** sens
 *generates fresh glucose measurements* after its official 15-day session has ended, while
 the coin cell still has power.
 
+> **Experiment concluded (2026-12-08). Result: negative.** On a Libre 2 Plus the sensor
+> locks its memory behind Abbott's authenticated access path: it answers identity commands
+> (`GetSystemInfo`, `GetPatchInfo`) but refuses every memory-read command, so a third-party
+> app can retrieve **neither fresh nor cached data** without activation keys — and an ended
+> sensor cannot be activated. No firmware rewrite is involved or would help. See
+> **[FINDINGS.md](FINDINGS.md)** for the full write-up, raw device output, guidance for
+> people with a still-live sensor, and notes for future researchers.
+
 > ⚠️ Readings from an expired sensor are **unvalidated**. The app labels them as such and
 > will not display a glucose value it cannot actually decode. Do not use any value from
 > this app for insulin dosing or any treatment decision.

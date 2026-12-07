@@ -139,7 +139,6 @@ class MainActivity : AppCompatActivity() {
         val uid = tag.id.reversed().joinToString("") { "%02X".format(it) }
         try {
             nfcv.connect()
-            nfcv.timeout = 1000
             val fram = readAllBlocks(nfcv)
             nfcv.close()
 
